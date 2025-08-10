@@ -1,6 +1,10 @@
 import asyncio
 import struct
 import socket
+import sys
+
+if sys.platform == 'win32':
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
 async def recv_all(reader: asyncio.StreamReader, n: int) -> bytes:
     data = b''
@@ -64,8 +68,9 @@ async def udp_relay(udp_sock, client_addr):
 
             # Receive response from target
             try:
-                resp, _ = await asyncio.wait_for(loop.sock_recvfrom(target_sock, 65535), timeout=5)
+                resp, _ = await asyncio.wait_for(loop.sock_recvfrom(target_sock, 65535), timeout=1)
             except asyncio.TimeoutError:
+                await asyncio.sleep(0)
                 continue
 
             # Build SOCKS5 UDP response packet
@@ -83,10 +88,29 @@ async def udp_relay(udp_sock, client_addr):
             # Send back to client UDP socket (client_addr)
             await loop.sock_sendto(udp_sock, resp_pkt, addr)
 
+        except asyncio.CancelledError:
+            # Task cancellation requested, exit loop cleanly
+            print("UDP relay task cancelled")
+            break
+        except OSError as e:
+            if e.winerror == 995:
+                # This is expected when socket is closed during recv
+                print("Socket closed, exiting UDP relay")
+                break
+            if e.winerror == 10038:
+                # This is expected when socket is closed, but script continues to run
+                print("Socket closed (but not caught), exiting UDP relay")
+                break
+            else:
+                print(f"UDP relay OSError: {e}")
+                break
         except Exception as e:
-            # Ignore errors, but optionally log
-            # print("UDP relay error:", e)
-            pass
+            print(f"UDP relay error: {e}")
+            # You might want to break here if it's a fatal error,
+            # or continue for recoverable ones
+            # For now, continue listening:
+            break
+            continue
 
 async def handle_socks_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     try:
