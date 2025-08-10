@@ -11,6 +11,83 @@ async def recv_all(reader: asyncio.StreamReader, n: int) -> bytes:
         data += more
     return data
 
+async def udp_relay(udp_sock, client_addr):
+    loop = asyncio.get_running_loop()
+    # Create socket for outgoing UDP packets to targets
+    target_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    target_sock.setblocking(False)
+
+    while True:
+        try:
+            data, addr = await loop.sock_recvfrom(udp_sock, 65535)
+            # Parse SOCKS5 UDP header:
+            # +----+------+------+----------+----------+----------+
+            # |RSV | FRAG | ATYP | DST.ADDR | DST.PORT |   DATA   |
+            # +----+------+------+----------+----------+----------+
+            # | 2  |  1   |  1   | Variable |    2     | Variable |
+            # +----+------+------+----------+----------+----------+
+            if len(data) < 4:
+                continue
+            rsv, frag, atyp = struct.unpack('!HBB', data[:4])
+            if rsv != 0 or frag != 0:
+                # We don’t support fragmentation
+                continue
+
+            offset = 4
+            if atyp == 1:  # IPv4
+                if len(data) < offset + 4 + 2:
+                    continue
+                dst_addr = socket.inet_ntoa(data[offset:offset+4])
+                offset += 4
+            elif atyp == 3:  # Domain
+                domain_len = data[offset]
+                offset += 1
+                if len(data) < offset + domain_len + 2:
+                    continue
+                dst_addr = data[offset:offset+domain_len].decode()
+                offset += domain_len
+            elif atyp == 4:  # IPv6
+                if len(data) < offset + 16 + 2:
+                    continue
+                dst_addr = socket.inet_ntop(socket.AF_INET6, data[offset:offset+16])
+                offset += 16
+            else:
+                # Unsupported ATYP
+                continue
+
+            dst_port = struct.unpack('!H', data[offset:offset+2])[0]
+            offset += 2
+            payload = data[offset:]
+
+            # Send payload to target
+            await loop.sock_sendto(target_sock, payload, (dst_addr, dst_port))
+
+            # Receive response from target
+            try:
+                resp, _ = await asyncio.wait_for(loop.sock_recvfrom(target_sock, 65535), timeout=5)
+            except asyncio.TimeoutError:
+                continue
+
+            # Build SOCKS5 UDP response packet
+            resp_pkt = b'\x00\x00' + b'\x00'  # RSV and FRAG = 0
+            # ATYP + DST.ADDR + DST.PORT (echo back source of response)
+            try:
+                ip_packed = socket.inet_aton(dst_addr)
+                resp_pkt += b'\x01' + ip_packed
+            except OSError:
+                # Domain name (unlikely in response, but fallback)
+                resp_pkt += b'\x03' + bytes([len(dst_addr)]) + dst_addr.encode()
+            resp_pkt += struct.pack('!H', dst_port)
+            resp_pkt += resp
+
+            # Send back to client UDP socket (client_addr)
+            await loop.sock_sendto(udp_sock, resp_pkt, addr)
+
+        except Exception as e:
+            # Ignore errors, but optionally log
+            # print("UDP relay error:", e)
+            pass
+
 async def handle_socks_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     try:
         # 1. SOCKS5 handshake
@@ -44,12 +121,44 @@ async def handle_socks_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             await writer.wait_closed()
             return
 
-        if cmd != 1:  # only CONNECT supported
+        if cmd not in (1, 3):  # only CONNECT supported
             # Reply: Command not supported
             writer.write(b'\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00')
             await writer.drain()
             writer.close()
             await writer.wait_closed()
+            return
+
+        if cmd == 3:  # UDP ASSOCIATE
+            # Create UDP socket bound to local interface
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_sock.bind(('0.0.0.0', 0))  # bind to any free port
+            udp_sock.setblocking(False)
+            udp_host, udp_port = udp_sock.getsockname()
+
+            # Reply with UDP relay info
+            reply = b'\x05\x00\x00\x01' + socket.inet_aton(udp_host) + struct.pack('!H', udp_port)
+            writer.write(reply)
+            await writer.drain()
+
+            # Get client UDP addr from TCP socket info
+            client_addr = writer.get_extra_info('peername')
+
+            # Start UDP relay task
+            asyncio.create_task(udp_relay(udp_sock, client_addr))
+
+            # Keep TCP connection open until client closes
+            try:
+                while True:
+                    data = await reader.read(4096)
+                    if not data:
+                        break
+            except Exception:
+                pass
+            finally:
+                udp_sock.close()
+                writer.close()
+                await writer.wait_closed()
             return
 
         # Parse address
@@ -87,7 +196,7 @@ async def handle_socks_client(reader: asyncio.StreamReader, writer: asyncio.Stre
         await writer.drain()
 
         # 5. Relay data between client and remote
-        async def relay(reader, writer):
+        async def _relay(reader, writer):
             try:
                 while True:
                     data = await reader.read(4096)
@@ -104,6 +213,22 @@ async def handle_socks_client(reader: asyncio.StreamReader, writer: asyncio.Stre
                 except Exception:
                     pass
 
+        async def relay(reader, writer):
+            try:
+                while True:
+                    data = await reader.read(4096)
+                    if not data:
+                        # Signal EOF on writer (half-close)
+                        try:
+                            writer.write_eof()
+                        except Exception:
+                            pass
+                        break
+                    writer.write(data)
+                    await writer.drain()
+            except Exception as e:
+                print(f"Relay error: {e}")
+
         await asyncio.gather(
             relay(reader, remote_writer),
             relay(remote_reader, writer)
@@ -118,8 +243,8 @@ async def handle_socks_client(reader: asyncio.StreamReader, writer: asyncio.Stre
             pass
 
 async def main():
-    server = await asyncio.start_server(handle_socks_client, '127.0.0.1', 1080)
-    print("SOCKS5 proxy running on 127.0.0.1:1080")
+    server = await asyncio.start_server(handle_socks_client, '0.0.0.0', 1080)
+    print("SOCKS5 proxy running on 0.0.0.0:1080")
     async with server:
         await server.serve_forever()
 
